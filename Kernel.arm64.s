@@ -207,6 +207,7 @@ FN _http_handle
     bl _kernel_dispatch
     bl _session_finish              // Set-Cookie, when the browser needs the id
 2:  bl _mem_uncatch
+    bl _db_request_end              // D5: PDO's destructor (open transaction)
     mov x0, x19
     bl _response_send
     LA x0, _requests_served         // shared by every worker

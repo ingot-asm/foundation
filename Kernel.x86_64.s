@@ -225,6 +225,7 @@ FN _http_handle
     call _kernel_dispatch
     call _session_finish                    # Set-Cookie, when the browser needs the id
 2:  call _mem_uncatch
+    call _db_request_end                    # D5: PDO's destructor (open transaction)
     mov rdi, rbx
     call _response_send
     lock inc qword ptr [rip + _requests_served]   # shared by every worker
