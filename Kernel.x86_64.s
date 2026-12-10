@@ -2,16 +2,16 @@
 #  Illuminate\Foundation — Application entry point, HTTP Kernel, Console Kernel
 #  (x86-64 port of Kernel.arm64.s)
 #
-#    ingot serve        start the HTTP server (port from APP_PORT)
-#    ingot route:list   print the route table
-#    ingot view:render <view>   render one view to stdout (tests)
-#    ingot tinker | db:sql | migrate* | db:seed   see Console.x86_64.s
+#    ingot [serve]      start the HTTP server (port from APP_PORT)
+#    ingot <command>    any registered command (the commands registry:
+#                       route:list — Routing, view:render — View, tinker,
+#                       migrate* — Console, db:sql — Sqlite, …)
 #
 #  _start in framework/Platform/Linux.x86_64.s (after it set up the main
 #  thread's context, see thread.inc) calls _kernel_main(argc, argv).
 # ============================================================================
 .include "ingot.inc"
-.include "mem.inc"
+.include "core/mem.inc"
 
 SECTION_DATA
 .p2align 3
@@ -24,57 +24,46 @@ _one:             .long 1
 
 # ---------------------------------------------------------------------------
 # int _kernel_main(argc, argv)
-#   rbx argc, later the bind address     r12 argv, later the client fd
-#   r13 argv[1]                          r14 port      r15 listening socket
-#   [rsp .. rsp+16) struct sockaddr_in
+#   rbx argc, then the exit status       r12 argv
 # ---------------------------------------------------------------------------
 FN _kernel_main
-    ENTER 16
+    ENTER
     mov rbx, rdi
     mov r12, rsi
     call _env_load
     call _mem_boot                          # MEMORY_LIMIT & co. (Support/Chunks)
-    call _AppServiceProvider_boot           # App\Providers\AppServiceProvider::boot()
+    mov edi, HOOK_BOOT                      # the modules' boot hooks, then the app's
+    xor esi, esi                            # service providers (SERVICE_PROVIDER)
+    call _hooks_run
     xor edi, edi
     call _time
     STG rax, _boot_time
-    cmp rbx, 2
-    jl Lserve
-    mov r13, qword ptr [r12 + 8]
-    mov rdi, r13
-    LSTR rsi, "route:list"
-    call _str_cmp_eq
-    test rax, rax
-    jz 1f
-    call _routes_print
-    xor eax, eax
-    jmp Lexit
-1:  mov rdi, r13
-    LSTR rsi, "view:render"
-    call _str_cmp_eq
-    test rax, rax
-    jz 1f
-    cmp rbx, 3
-    jl 2f
-    mov rdi, qword ptr [r12 + 16]
-    call _view_render_command
-    jmp Lexit
-1:  mov rdi, r13
-    LSTR rsi, "serve"
-    call _str_cmp_eq
-    test rax, rax
-    jnz Lserve
-    mov rdi, rbx                            # tinker, db:sql, migrate*, db:seed
+    mov rdi, rbx
     mov rsi, r12
-    call _console_command                   # (framework/Foundation/Console.x86_64.s)
+    cmp rbx, 2
+    jl 1f
+    call _console_command                   # the commands registry (Console/Console.x86_64.s)
     test rax, rax
     jns Lexit
+    jmp 2f
+1:  call _cmd_serve                         # no command: serve
+    jmp Lexit
 2:  LSTR rdi, "\n  Ingot Framework (x86_64)\n\n  Usage: ingot [serve|route:list|view:render <view>]\n         ingot tinker --execute=<expr> | db:sql <file|-> | db:dump <file>\n         ingot migrate[:fresh|:rollback|:status] | db:seed\n\n"
     call _print_cstr
     mov eax, 1
-    jmp Lexit
+Lexit:
+    mov rbx, rax
+    call _mem_debug_line                    # MEMORY_DEBUG: the memory counters
+    mov rax, rbx
+    LEAVE
 
-Lserve:
+# ---------------------------------------------------------------------------
+# int _cmd_serve(argc, argv) — `ingot serve` (Foundation/registry.s)
+#   rbx the bind address   r14 port   r15 listening socket
+#   [rsp .. rsp+16) struct sockaddr_in
+# ---------------------------------------------------------------------------
+FN _cmd_serve
+    ENTER 16
     call _threads_config                    # MIN/TARGET/MAX_THREADS (Foundation/Threads)
     # port
     LSTR rdi, "APP_PORT"
@@ -168,7 +157,7 @@ Lserve:
     call _threads_banner
     mov rdi, r15
     call _threads_serve                     # the pool (Foundation/Threads) until SIGINT/SIGTERM
-    jmp Lexit
+    LEAVE
 
 Lfail:
     LSTR rdi, "\n  \033[37;41m ERROR \033[0m Failed to listen on port "
@@ -178,10 +167,6 @@ Lfail:
     LSTR rdi, " (is it already in use?)\n\n"
     call _print_cstr
     mov eax, 1
-Lexit:
-    mov rbx, rax
-    call _mem_debug_line                    # MEMORY_DEBUG: the memory counters
-    mov rax, rbx
     LEAVE
 
 # ---------------------------------------------------------------------------
@@ -200,10 +185,9 @@ FN _http_handle
     mov r12, rax
     call _arena_reset
     call _response_reset
-    call _view_reset
-    call _session_reset
-    mov qword ptr fs:[T_route_param_count], 0
-    mov qword ptr fs:[T_current_route], 0
+    mov edi, HOOK_REQUEST_START             # each module's per-request state (registry:
+    mov esi, REQ_HTTP                       # the view, the session, the route)
+    call _hooks_run
     mov qword ptr fs:[T_req_method_len], 0
     mov qword ptr fs:[T_req_path_len], 0
     mov qword ptr fs:[T_req_is_head], 0
@@ -221,11 +205,17 @@ FN _http_handle
     mov edi, 400
     call _abort
     jmp 2f
-1:  call _view_share_defaults
+1:  mov edi, HOOK_REQUEST_READY             # View::share() (View, Session/Bridge/View)
+    xor esi, esi
+    call _hooks_run
     call _kernel_dispatch
-    call _session_finish                    # Set-Cookie, when the browser needs the id
+    mov edi, HOOK_REQUEST_HANDLED           # the session's Set-Cookie, when the browser needs the id
+    xor esi, esi
+    call _hooks_run
 2:  call _mem_uncatch
-    call _db_request_end                    # D5: PDO's destructor (open transaction)
+    mov edi, HOOK_REQUEST_END               # the modules' request end (registry; the database:
+    xor esi, esi                            # PDO's destructor rolls an open transaction back)
+    call _hooks_run
     mov rdi, rbx
     call _response_send
     lock inc qword ptr [rip + _requests_served]   # shared by every worker
@@ -239,7 +229,9 @@ FN _http_handle
 7:  call _mem_fatal_log
     call _arena_reset
     call _response_reset
-    call _view_reset
+    mov edi, HOOK_REQUEST_START             # REQ_RECOVER: what the error page needs
+    mov esi, REQ_RECOVER
+    call _hooks_run
     mov rdi, rsp
     call _mem_catch
     test rax, rax
@@ -254,100 +246,25 @@ FN _http_handle
     call _echo_cstr
     jmp 2b
 
-# Variables every view sees, like View::share() in a service provider.
-FN _view_share_defaults
-    ENTER
-    LSTR rdi, "APP_NAME"
-    LSTR rsi, "Ingot"
-    call _env_or
-    mov rsi, rax                            # rdx = len already
-    LSTR rdi, "app_name"
-    call _view_with
-    LA rsi, _platform_arch                  # where this binary runs, for the views
-    LSTR rdi, "platform_arch"
-    call _view_with_cstr
-    LA rsi, _platform_os
-    LSTR rdi, "platform_os"
-    call _view_with_cstr
-    LA rsi, _platform_format
-    LSTR rdi, "platform_format"
-    call _view_with_cstr
-    LSTR rdi, "errors"                      # ShareErrorsFromSession: the ViewErrorBag
-    mov esi, V_OBJECT
-    mov edx, OBJ_ERRORS
-    xor ecx, ecx
-    call _view_with_value
-    call _view_share_mark                   # the above are View::share() data: visible in every view
-    LEAVE
-
-# `ingot view:render <view>` — render a view to stdout, outside any request.
-# Used by tests/blade/run.sh; VIEW_PATH can point it at another view root.
-# Exit status 1 when the view is missing or rendering fails (status >= 500).
-# The session has the oracle's fixed CSRF token and the state in
-# $BLADE_STATE (_session_fake).
-FN _view_render_command
-    ENTER MEMJMP_SIZE
-    mov rbx, rdi                            # view name (cstr)
-    call _arena_reset
-    call _response_reset
-    call _view_reset
-    call _session_reset
-    call _session_fake
-    mov rdi, rsp
-    call _mem_catch
-    test rax, rax
-    jnz 7f
-    call _view_share_defaults
-    mov rdi, rbx
-    call _view
-    call _mem_uncatch
-    TLDG rdi, T_res_buf
-    TLDG rsi, T_res_len
-    call _print
-    xor eax, eax
-    cmp qword ptr fs:[T_res_status], 500
-    setae al
-    LEAVE
-    # a fatal memory error: PHP's message as the CLI displays it
-    # (display_errors=STDOUT); what the view rendered so far was in an
-    # output buffer, which PHP discards after running out of memory
-    # (php_request_shutdown), so it is dropped here too; exit status 255
-7:  LSTR rdi, "\nFatal error: "
-    call _print_cstr
-    call _mem_fatal_message
-    mov rdi, rax
-    mov rsi, rdx
-    call _print
-    LSTR rdi, "\n"
-    call _print_cstr
-    mov eax, 255
-    LEAVE
-
-# Send the request through the global middleware, then the router; a
-# matched route runs its group's middleware (_web_middleware: session, CSRF)
-# before the controller.
-#   rbx middleware cursor (then the matched route), r12 "URI matched with another method"
+# Send the request through the global middleware (MW_GLOBAL: the app's
+# MIDDLEWARE), then the router (the HOOK_DISPATCH slot: Routing, which runs
+# the matched route's MW_WEB middleware — session, CSRF — before the
+# controller). Unrouted: a file under public/, or 404 / 405.
+#   r12 "URI matched with another method"
 FN _kernel_dispatch
     ENTER
-    LA rbx, _app_middleware
-1:  mov rax, qword ptr [rbx]
-    add rbx, 8
-    test rax, rax
-    jz 2f
-    call rax
+    mov edi, MW_GLOBAL
+    call _middleware_run                    # Http/Middleware
     test rax, rax
     jnz 9f                                  # middleware short-circuited
-    jmp 1b
-2:  call _router_match
+    mov edi, HOOK_DISPATCH
+    call _hook_find
+    xor edx, edx
     test rax, rax
-    jz 3f
-    mov rbx, rax
-    call _web_middleware
+    jz 3f                                   # no router: nothing is routed
+    call rax
     test rax, rax
     jnz 9f
-    mov rdi, rbx
-    call _router_dispatch
-    jmp 9f
 3:  mov r12, rdx                            # method mismatch?
     LSTR rdi, "GET"
     call _request_method_is

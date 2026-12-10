@@ -1,10 +1,10 @@
 // ============================================================================
 //  Illuminate\Foundation — Application entry point, HTTP Kernel, Console Kernel
 //
-//    ingot serve        start the HTTP server (port from APP_PORT)
-//    ingot route:list   print the route table
-//    ingot view:render <view>   render one view to stdout (tests)
-//    ingot tinker | db:sql | migrate* | db:seed   see Console.arm64.s
+//    ingot [serve]      start the HTTP server (port from APP_PORT)
+//    ingot <command>    any registered command (the commands registry:
+//                       route:list — Routing, view:render — View, tinker,
+//                       migrate* — Console, db:sql — Sqlite, …)
 //
 //  _kernel_main is the entry: on macOS, libSystem calls _main in
 //  framework/Platform/Darwin.arm64.s (which first moves onto a thread
@@ -12,7 +12,7 @@
 //  framework/Platform/Linux.arm64.s does.
 // ============================================================================
 .include "ingot.inc"
-.include "mem.inc"
+.include "core/mem.inc"
 
 
 SECTION_DATA
@@ -25,50 +25,44 @@ _one:             .long 1
                   .long 0
 
 // ---------------------------------------------------------------------------
+// int _kernel_main(argc, argv)    x19 argc, then the exit status   x20 argv
 FN _kernel_main
     ENTER
-    sub sp, sp, #32
     mov x19, x0
     mov x20, x1
     bl _env_load
     bl _mem_boot                    // MEMORY_LIMIT & co. (Support/Chunks)
-    bl _AppServiceProvider_boot     // App\Providers\AppServiceProvider::boot()
+    mov x0, #HOOK_BOOT              // the modules' boot hooks, then the app's
+    mov x1, #0                      // service providers (SERVICE_PROVIDER)
+    bl _hooks_run
     mov x0, #0
     bl _time
     STG x0, _boot_time, x9
-    cmp x19, #2
-    b.lt Lserve
-    ldr x21, [x20, #8]
-    mov x0, x21
-    LSTR x1, "route:list"
-    bl _str_cmp_eq
-    cbz x0, 1f
-    bl _routes_print
-    mov x0, #0
-    b Lexit
-1:  mov x0, x21
-    LSTR x1, "view:render"
-    bl _str_cmp_eq
-    cbz x0, 1f
-    cmp x19, #3
-    b.lt 2f
-    ldr x0, [x20, #16]
-    bl _view_render_command
-    b Lexit
-1:  mov x0, x21
-    LSTR x1, "serve"
-    bl _str_cmp_eq
-    cbnz x0, Lserve
-    mov x0, x19                     // tinker, db:sql, migrate*, db:seed
+    mov x0, x19
     mov x1, x20
-    bl _console_command             // (framework/Foundation/Console.arm64.s)
+    cmp x19, #2
+    b.lt 1f
+    bl _console_command             // the commands registry (Console/Console.arm64.s)
     tbz x0, #63, Lexit
+    b 2f
+1:  bl _cmd_serve                   // no command: serve
+    b Lexit
 2:  LSTR x0, "\n  Ingot Framework (arm64)\n\n  Usage: ingot [serve|route:list|view:render <view>]\n         ingot tinker --execute=<expr> | db:sql <file|-> | db:dump <file>\n         ingot migrate[:fresh|:rollback|:status] | db:seed\n\n"
     bl _print_cstr
     mov x0, #1
-    b Lexit
+Lexit:
+    mov x19, x0
+    bl _mem_debug_line              // MEMORY_DEBUG: the memory counters
+    mov x0, x19
+    LEAVE
 
-Lserve:
+// ---------------------------------------------------------------------------
+// int _cmd_serve(argc, argv) — `ingot serve` (Foundation/registry.s)
+//   x22 port, x23 listening socket, x25 the bind address, [sp] sockaddr_in
+// ---------------------------------------------------------------------------
+FN _cmd_serve
+    ENTER
+    sub sp, sp, #32
     bl _threads_config              // MIN/TARGET/MAX_THREADS (Foundation/Threads)
     // port
     LSTR x0, "APP_PORT"
@@ -151,7 +145,7 @@ Lserve:
     bl _threads_banner
     mov x0, x23
     bl _threads_serve               // the pool (Foundation/Threads) until SIGINT/SIGTERM
-    b Lexit
+    b 9f
 
 Lfail:
     LSTR x0, "\n  \033[37;41m ERROR \033[0m Failed to listen on port "
@@ -161,11 +155,7 @@ Lfail:
     LSTR x0, " (is it already in use?)\n\n"
     bl _print_cstr
     mov x0, #1
-Lexit:
-    mov x19, x0
-    bl _mem_debug_line              // MEMORY_DEBUG: the memory counters
-    mov x0, x19
-    add sp, sp, #32
+9:  add sp, sp, #32
     LEAVE
 
 // ---------------------------------------------------------------------------
@@ -184,10 +174,9 @@ FN _http_handle
     mov x20, x0
     bl _arena_reset
     bl _response_reset
-    bl _view_reset
-    bl _session_reset
-    TSTG xzr, T_route_param_count, x9
-    TSTG xzr, T_current_route, x9
+    mov x0, #HOOK_REQUEST_START     // each module's per-request state (registry:
+    mov x1, #REQ_HTTP               // the view, the session, the route)
+    bl _hooks_run
     TSTG xzr, T_req_method_len, x9
     TSTG xzr, T_req_path_len, x9
     TSTG xzr, T_req_is_head, x9
@@ -203,11 +192,17 @@ FN _http_handle
     mov x0, #400
     bl _abort
     b 2f
-1:  bl _view_share_defaults
+1:  mov x0, #HOOK_REQUEST_READY     // View::share() (View, Session/Bridge/View)
+    mov x1, #0
+    bl _hooks_run
     bl _kernel_dispatch
-    bl _session_finish              // Set-Cookie, when the browser needs the id
+    mov x0, #HOOK_REQUEST_HANDLED   // the session's Set-Cookie, when the browser needs the id
+    mov x1, #0
+    bl _hooks_run
 2:  bl _mem_uncatch
-    bl _db_request_end              // D5: PDO's destructor (open transaction)
+    mov x0, #HOOK_REQUEST_END       // the modules' request end (registry; the database:
+    mov x1, #0                      // PDO's destructor rolls an open transaction back)
+    bl _hooks_run
     mov x0, x19
     bl _response_send
     LA x0, _requests_served         // shared by every worker
@@ -224,7 +219,9 @@ FN _http_handle
 7:  bl _mem_fatal_log
     bl _arena_reset
     bl _response_reset
-    bl _view_reset
+    mov x0, #HOOK_REQUEST_START     // REQ_RECOVER: what the error page needs
+    mov x1, #REQ_RECOVER
+    bl _hooks_run
     mov x0, sp
     bl _mem_catch
     cbnz x0, 6f
@@ -238,94 +235,21 @@ FN _http_handle
     bl _echo_cstr
     b 2b
 
-// Variables every view sees, like View::share() in a service provider.
-FN _view_share_defaults
-    ENTER
-    LSTR x0, "APP_NAME"
-    LSTR x1, "Ingot"
-    bl _env_or
-    mov x2, x1
-    mov x1, x0
-    LSTR x0, "app_name"
-    bl _view_with
-    LA x1, _platform_arch           // where this binary runs, for the views
-    LSTR x0, "platform_arch"
-    bl _view_with_cstr
-    LA x1, _platform_os
-    LSTR x0, "platform_os"
-    bl _view_with_cstr
-    LA x1, _platform_format
-    LSTR x0, "platform_format"
-    bl _view_with_cstr
-    LSTR x0, "errors"               // ShareErrorsFromSession: the ViewErrorBag
-    mov x1, #V_OBJECT
-    mov x2, #OBJ_ERRORS
-    mov x3, #0
-    bl _view_with_value
-    bl _view_share_mark             // the above are View::share() data: visible in every view
-    LEAVE
-
-// `ingot view:render <view>` — render a view to stdout, outside any request.
-// Used by tests/blade/run.sh; VIEW_PATH can point it at another view root.
-// Exit status 1 when the view is missing or rendering fails (status >= 500).
-// The session has the oracle's fixed CSRF token and the state in
-// $BLADE_STATE (_session_fake).
-FN _view_render_command
-    ENTER
-    sub sp, sp, #MEMJMP_SIZE
-    mov x19, x0                     // view name (cstr)
-    bl _arena_reset
-    bl _response_reset
-    bl _view_reset
-    bl _session_reset
-    bl _session_fake
-    mov x0, sp
-    bl _mem_catch
-    cbnz x0, 7f
-    bl _view_share_defaults
-    mov x0, x19
-    bl _view
-    bl _mem_uncatch
-    TLDG x0, T_res_buf
-    TLDG x1, T_res_len
-    bl _print
-    TLDG x9, T_res_status
-    cmp x9, #500
-    cset x0, hs
-    b 9f
-    // a fatal memory error: PHP's message as the CLI displays it
-    // (display_errors=STDOUT); what the view rendered so far was in an
-    // output buffer, which PHP discards after running out of memory
-    // (php_request_shutdown), so it is dropped here too; exit status 255
-7:  LSTR x0, "\nFatal error: "
-    bl _print_cstr
-    bl _mem_fatal_message
-    bl _print
-    LSTR x0, "\n"
-    bl _print_cstr
-    mov x0, #255
-9:  add sp, sp, #MEMJMP_SIZE
-    LEAVE
-
-// Send the request through the global middleware, then the router; a
-// matched route runs its group's middleware (_web_middleware: session, CSRF)
-// before the controller.
+// Send the request through the global middleware (MW_GLOBAL: the app's
+// MIDDLEWARE), then the router (the HOOK_DISPATCH slot: Routing, which runs
+// the matched route's MW_WEB middleware — session, CSRF — before the
+// controller). Unrouted: a file under public/, or 404 / 405.
 FN _kernel_dispatch
     ENTER
-    LA x19, _app_middleware
-1:  ldr x9, [x19], #8
-    cbz x9, 2f
-    blr x9
+    mov x0, #MW_GLOBAL
+    bl _middleware_run              // Http/Middleware
     cbnz x0, 9f                     // middleware short-circuited
-    b 1b
-2:  bl _router_match
-    cbz x0, 3f
-    mov x19, x0
-    bl _web_middleware
+    mov x0, #HOOK_DISPATCH
+    bl _hook_find
+    mov x1, #0
+    cbz x0, 3f                      // no router: nothing is routed
+    blr x0
     cbnz x0, 9f
-    mov x0, x19
-    bl _router_dispatch
-    b 9f
 3:  mov x20, x1                     // method mismatch?
     LSTR x0, "GET"
     bl _request_method_is

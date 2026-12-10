@@ -36,7 +36,7 @@
 
 SECTION_DATA
 .p2align 3
-.globl _thr_min, _thr_target, _thr_max, _thr_live, _thr_busy, _thr_stop, _log_mutex
+.globl _thr_min, _thr_target, _thr_max, _thr_live, _thr_busy, _thr_stop
 _thr_min:     .quad 1
 _thr_target:  .quad 1
 _thr_max:     .quad 1
@@ -49,7 +49,6 @@ _thr_stop:    .quad 0               // set by SIGINT / SIGTERM
 _thr_listen:  .quad 0
 _thr_slots:   .quad 0               // ctx*[THR_CAP + 1] by TC_ID (supervisor only)
 _thr_nslots:  .quad 0               // occupied slots (not yet reaped)
-_log_mutex:   .quad 0               // one request-log line at a time (Kernel)
 thr_one:      .long 1, 0
 thr_rcvto:    .quad 5, 0            // a connection's SO_RCVTIMEO: 5 s
 thr_accto:    .quad 0, ACCEPT_MS * 1000
@@ -376,11 +375,10 @@ thr_worker_entry:
     mov x0, #0
     bl _sig_block                   // signals go to the supervisor
     bl thr_worker_loop
-    LDG x9, _tc_exit_hook
-    cbz x9, 1f
-    TCTX x0
-    blr x9
-1:  bl _arena_release
+    mov x0, #HOOK_THREAD_EXIT       // the modules' per-thread cleanup (registry)
+    TCTX x1
+    bl _hooks_run
+    bl _arena_release
     bl _response_release
     TCTX x9
     add x9, x9, #TC_STATE

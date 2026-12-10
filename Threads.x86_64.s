@@ -36,7 +36,7 @@
 
 SECTION_DATA
 .p2align 3
-.globl _thr_min, _thr_target, _thr_max, _thr_live, _thr_busy, _thr_stop, _log_mutex
+.globl _thr_min, _thr_target, _thr_max, _thr_live, _thr_busy, _thr_stop
 _thr_min:     .quad 1
 _thr_target:  .quad 1
 _thr_max:     .quad 1
@@ -49,7 +49,6 @@ _thr_stop:    .quad 0               # set by SIGINT / SIGTERM
 _thr_listen:  .quad 0
 _thr_slots:   .quad 0               # ctx*[THR_CAP + 1] by TC_ID (supervisor only)
 _thr_nslots:  .quad 0               # occupied slots (not yet reaped)
-_log_mutex:   .quad 0               # one request-log line at a time (Kernel)
 thr_rcvto:    .quad 5, 0            # a connection's SO_RCVTIMEO: 5 s
 thr_accto:    .quad 0, ACCEPT_MS * 1000
 
@@ -366,12 +365,10 @@ thr_worker_entry:
     xor edi, edi
     call _sig_block                         # signals go to the supervisor
     call thr_worker_loop
-    mov rax, qword ptr [rip + _tc_exit_hook]
-    test rax, rax
-    jz 1f
-    TCTX rdi
-    call rax
-1:  call _arena_release
+    mov edi, HOOK_THREAD_EXIT               # the modules' per-thread cleanup (registry)
+    TCTX rsi
+    call _hooks_run
+    call _arena_release
     call _response_release
     mov dword ptr fs:[TC_STATE], TS_EXITING # a plain store is a release on x86
     LEAVE                                   # the thread exits
